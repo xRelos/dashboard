@@ -1309,6 +1309,38 @@
         else renderCalendarGrid();
     });
 
+    async function fetchAllEvents(timeMin, timeMax) {
+        const listResp = await gapi.client.calendar.calendarList.list({ maxResults: 250 });
+        // El principal y los que estén marcados como visibles en Google Calendar
+        const calendars = (listResp.result.items || []).filter(c =>
+            (c.primary || c.selected) && c.accessRole !== 'freeBusyReader');
+
+        const results = await Promise.all(calendars.map(async cal => {
+            try {
+                const resp = await gapi.client.calendar.events.list({
+                    calendarId: cal.id,
+                    timeMin: timeMin.toISOString(),
+                    timeMax: timeMax.toISOString(),
+                    showDeleted: false,
+                    singleEvents: true,
+                    maxResults: 250,
+                    orderBy: 'startTime'
+                });
+                return (resp.result.items || []).map(ev => Object.assign(ev, {
+                    calendarId: cal.id,
+                    canEdit: cal.accessRole === 'owner' || cal.accessRole === 'writer'
+                }));
+            } catch (e) {
+                if (isAuthError(e)) throw e;
+                console.warn('No se pudo leer el calendario', cal.summary, e);
+                return []; // que un calendario fallido no rompa el resto
+            }
+        }));
+
+        const startMs = ev => new Date(ev.start.dateTime || ev.start.date + 'T00:00:00').getTime();
+        return results.flat().sort((a, b) => startMs(a) - startMs(b));
+    }
+
     async function loadCalendarMonthEvents() {
         if (!isAuthenticated) { renderCalendarGrid(); return; }
         if (isTokenExpired()) { silentReauth(); return; }
@@ -1317,16 +1349,7 @@
         const firstOfMonth = new Date(year, month, 1, 0, 0, 0);
         const lastOfMonth = new Date(year, month + 1, 0, 23, 59, 59);
         try {
-            const response = await gapi.client.calendar.events.list({
-                'calendarId': 'primary',
-                'timeMin': firstOfMonth.toISOString(),
-                'timeMax': lastOfMonth.toISOString(),
-                'showDeleted': false,
-                'singleEvents': true,
-                'maxResults': 250,
-                'orderBy': 'startTime'
-            });
-            calendarMonthEvents = response.result.items || [];
+            calendarMonthEvents = await fetchAllEvents(firstOfMonth, lastOfMonth);
             renderCalendarGrid();
         } catch (e) {
             console.error('Error calendario:', e);
@@ -1530,16 +1553,7 @@
         try {
             const now = new Date();
             const twoWeeksLater = new Date(now.getTime() + 14 * 24 * 60 * 60 * 1000);
-            const response = await gapi.client.calendar.events.list({
-                'calendarId': 'primary',
-                'timeMin': now.toISOString(),
-                'timeMax': twoWeeksLater.toISOString(),
-                'showDeleted': false,
-                'singleEvents': true,
-                'maxResults': 100,
-                'orderBy': 'startTime'
-            });
-            const items = response.result.items || [];
+            const items = await fetchAllEvents(now, twoWeeksLater);
             events = items.filter(ev => {
                 const endStr = ev.end.dateTime || ev.end.date;
                 if (!endStr) return false;
@@ -1593,9 +1607,9 @@
             infoDiv.appendChild(nameSpan); infoDiv.appendChild(timeSpan);
             const deleteBtn = document.createElement('button');
             deleteBtn.className = 'btn-delete';
-            deleteBtn.addEventListener('click', () => deleteCalendarEvent(event.id));
+            deleteBtn.addEventListener('click', () => deleteCalendarEvent(event.calendarId, event.id));
             deleteBtn.innerHTML = '<i data-lucide="x"></i>';
-            li.appendChild(infoDiv); li.appendChild(deleteBtn);
+            li.appendChild(infoDiv); if (event.canEdit) li.appendChild(deleteBtn);
             upcomingList.appendChild(li);
         });
         refreshIcons();
@@ -1627,10 +1641,10 @@
         }
     });
 
-    async function deleteCalendarEvent(eventId) {
+    async function deleteCalendarEvent(calendarId, eventId) {
         if (!confirm('¿Eliminar este evento?')) return;
         try {
-            await gapi.client.calendar.events.delete({ 'calendarId': 'primary', 'eventId': eventId });
+            await gapi.client.calendar.events.delete({ 'calendarId': calendarId, 'eventId': eventId });
             loadCalendarEvents();
             loadCalendarMonthEvents();
         } catch (error) {
